@@ -1,0 +1,1470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>SafeZone | Anonymous Support</title>
+    
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    
+    <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;800&display=swap" rel="stylesheet">
+
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        // تم إضافة 'increment' هنا لحل مشكلة التصويت
+        import { getFirestore, collection, addDoc, onSnapshot, query, orderBy, limit, doc, setDoc, serverTimestamp, updateDoc, deleteDoc, getDoc, where, getDocs, increment } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // 1. تعريف الإعدادات الافتراضية
+        const firebaseConfigDefault = {
+            apiKey: "AIzaSyBsG9nXWo2bNykKSEWIDcGTQTK8OF7lors",
+            authDomain: "safezone-3db68.firebaseapp.com",
+            projectId: "safezone-3db68",
+            storageBucket: "safezone-3db68.firebasestorage.app",
+            messagingSenderId: "1065774652366",
+            appId: "1:1065774652366:web:473d69a56215becc89299f",
+            measurementId: "G-VSTQW31WV4"
+        };
+
+        // 2. استخدام الإعدادات الافتراضية أو الإعدادات المُمررة
+        const firebaseConfig = (typeof __firebase_config !== 'undefined' && __firebase_config) 
+            ? JSON.parse(__firebase_config) 
+            : firebaseConfigDefault;
+
+        // --- APP STATE & INIT ---
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'safezone-default';
+        
+        let currentUser = null;
+        let userProfile = null;
+        let unsubMessages = null;
+        let unsubNotes = null;
+        let unsubNotifications = null; 
+        let primaryAdminUID = null; // To store the main admin's UID for user private chat
+
+        // DOM Elements
+        const views = {
+            entry: document.getElementById('view-entry'),
+            feed: document.getElementById('view-feed'),
+            notes: document.getElementById('view-notes'),
+            admin: document.getElementById('view-admin'),
+            notifications: document.getElementById('view-notifications')
+        };
+        const nav = document.getElementById('main-nav');
+        const notificationCountBadge = document.getElementById('notification-count-badge');
+
+        // --- AUTHENTICATION & STARTUP ---
+        
+        async function getPrimaryAdminUID() {
+            if (primaryAdminUID) return primaryAdminUID;
+            try {
+                // Search for any user with the admin role
+                const profilesRef = collection(db, 'artifacts', appId, 'users');
+                // The structure requires iterating through user documents to check subcollection data
+                const usersSnap = await getDocs(profilesRef);
+                
+                for (const userDoc of usersSnap.docs) {
+                    const profileRef = doc(db, 'artifacts', appId, 'users', userDoc.id, 'profile', 'info');
+                    const profileSnap = await getDoc(profileRef);
+                    if (profileSnap.exists() && profileSnap.data().role === 'admin') {
+                        primaryAdminUID = profileSnap.data().uid;
+                        return primaryAdminUID;
+                    }
+                }
+
+                // Fallback: If no admin is set up, this feature won't work, but we'll return null gracefully.
+                return null; 
+                
+            } catch (e) {
+                console.error("Error finding admin UID:", e);
+                return null;
+            }
+        }
+
+
+        async function initAuth() {
+            try {
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                console.error("Auth Error:", error);
+                alert("Could not connect to SafeZone security layer. Please refresh.");
+            }
+        }
+
+        onAuthStateChanged(auth, async (user) => {
+            if (user) {
+                currentUser = user;
+                // Check if profile exists
+                const userRef = doc(db, 'artifacts', appId, 'users', user.uid, 'profile', 'info');
+                try {
+                    const docSnap = await getDoc(userRef);
+                    
+                    if (docSnap.exists()) {
+                        userProfile = docSnap.data();
+                        if(userProfile.isBlocked) {
+                            document.body.innerHTML = "<div class='flex h-screen items-center justify-center bg-slate-900 text-white'><h1>Account Suspended</h1></div>";
+                            return;
+                        }
+                        
+                        // Load primary admin UID immediately after successful login
+                        await getPrimaryAdminUID(); 
+                        
+                        enterApp(false); // Skip onboarding if profile exists
+                    } else {
+                        // Stay on entry view
+                    }
+                } catch (e) {
+                    console.error("Profile fetch error:", e);
+                }
+            } else {
+                // If user logs out, ensure the view is reset to entry
+                if (views.feed && !views.entry.classList.contains('hidden')) {
+                    // Already on entry screen, do nothing
+                } else {
+                    resetViews();
+                }
+            }
+        });
+
+        // دالة جديدة لإعادة تعيين العرض
+        function resetViews() {
+            Object.values(views).forEach(el => el.classList.add('hidden'));
+            views.entry.classList.remove('hidden');
+            nav.classList.add('hidden');
+            currentUser = null;
+            userProfile = null;
+            primaryAdminUID = null; // Reset admin UID on logout
+        }
+
+        // دالة جديدة لتسجيل الخروج
+        window.logoutUser = async () => {
+            if (confirm("Are you sure you want to log out?")) {
+                try {
+                    if (unsubMessages) unsubMessages();
+                    if (unsubNotes) unsubNotes();
+                    if (unsubNotifications) unsubNotifications(); 
+                    await signOut(auth);
+                    showToast("Logged out successfully. See you soon.", "info", 5000);
+                    // The onAuthStateChanged listener will call resetViews()
+                } catch(e) {
+                    console.error("Logout error:", e);
+                    showToast("Error logging out. Please try again.", "error");
+                }
+            }
+        };
+
+        // --- CORE FUNCTIONS ---
+
+        window.handleEntry = async () => {
+            if (!currentUser) {
+                showToast("Connecting... please wait.", "info");
+                return;
+            }
+
+            const nick = document.getElementById('input-nick').value.trim();
+            const bio = document.getElementById('input-bio').value.trim();
+            const mood = document.getElementById('input-mood').value;
+            const terms = document.getElementById('check-terms').checked;
+            const adminCode = document.getElementById('input-admin-code').value.trim();
+
+            if (!terms) return showToast("Please accept the community rules.", "error");
+            if (!nick || !bio) return showToast("Nickname and bio are required.", "error");
+            if (nick.length < 3) return showToast("Nickname too short.", "error");
+
+            const isAdmin = adminCode === "safezone2025"; // الكود الإداري: safezone2025
+
+            const profileData = {
+                nickname: nick,
+                bio: bio,
+                mood: mood,
+                role: isAdmin ? 'admin' : 'user',
+                createdAt: serverTimestamp(),
+                isBlocked: false,
+                uid: currentUser.uid
+            };
+
+            try {
+                // Save public profile
+                await setDoc(doc(db, 'artifacts', appId, 'users', currentUser.uid, 'profile', 'info'), profileData);
+                userProfile = profileData;
+                
+                // Update Admin UID if this user is the new admin
+                if (isAdmin) primaryAdminUID = currentUser.uid;
+                
+                enterApp(true);
+            } catch (e) {
+                console.error(e);
+                showToast("Error creating profile. Try again.", "error");
+            }
+        };
+
+        function enterApp(isNew) {
+            views.entry.classList.add('hidden');
+            nav.classList.remove('hidden');
+            
+            // Fix: Show Admin Tab if applicable
+            const navAdminButton = document.getElementById('nav-admin');
+            if (userProfile && userProfile.role === 'admin') {
+                navAdminButton.classList.remove('hidden');
+            } else {
+                navAdminButton.classList.add('hidden'); // إخفاء الزر إذا لم يكن إداريًا
+            }
+
+            // Load Feed by default
+            navigate('feed');
+            
+            // Start Notification Listener
+            loadNotifications();
+            
+            if (isNew) showToast(`Welcome to SafeZone, ${userProfile.nickname}`, "success");
+        }
+
+        window.navigate = (viewName) => {
+            // Hide all
+            Object.values(views).forEach(el => el.classList.add('hidden'));
+            document.querySelectorAll('.nav-btn').forEach(el => el.classList.remove('text-teal-400', 'bg-slate-800'));
+            
+            // Show Target
+            views[viewName].classList.remove('hidden');
+            document.getElementById(`nav-${viewName}`).classList.add('text-teal-400', 'bg-slate-800');
+
+            // Data Loaders
+            if (viewName === 'feed') loadFeed();
+            if (viewName === 'notes') loadNotes();
+            if (viewName === 'admin') loadAdmin();
+            if (viewName === 'notifications') markNotificationsAsRead(); // Mark as read when viewing
+        };
+
+        // --- FEED LOGIC (MESSAGING + AI + POLLS) ---
+
+        function loadFeed() {
+            if (!currentUser) return; // Guard clause
+            if (unsubMessages) unsubMessages(); 
+
+            // 1. عرض الرسائل العامة (مرتبة من الأقدم للأحدث)
+            const qMessages = query(collection(db, 'artifacts', appId, 'public', 'data', 'messages'), orderBy('createdAt', 'asc'), limit(50));
+            
+            const feedContainer = document.getElementById('feed-container');
+            
+            unsubMessages = onSnapshot(qMessages, async (snapshot) => {
+                feedContainer.innerHTML = '';
+
+                // Load and display Polls (Quizzes) first
+                await displayPolls(feedContainer);
+                
+                // Display Private Admin Messages (for the user) and allow reply
+                if (userProfile.role !== 'admin') {
+                    await displayPrivateMessages(feedContainer);
+                }
+
+
+                // Display Public Messages
+                snapshot.forEach(doc => {
+                    const msg = doc.data();
+                    feedContainer.appendChild(createMessageCard(doc.id, msg));
+                });
+                
+                // التمرير تلقائيا إلى الأسفل (لأحدث رسالة)
+                setTimeout(() => {
+                    feedContainer.scrollTop = feedContainer.scrollHeight;
+                }, 100); 
+
+            }, (error) => {
+                console.error("Feed error:", error);
+            });
+        }
+
+        // دالة لعرض رسائل الإداري الخاصة للمستخدم (في أعلى الفيد) و إتاحة الرد
+        async function displayPrivateMessages(container) {
+            if (userProfile.role === 'admin' || !primaryAdminUID) return; // Admins see private messages in admin panel, skip if no admin found
+            
+            const adminUID = primaryAdminUID; 
+            const chatID = getChatId(currentUser.uid, adminUID);
+            const qPrivate = query(
+                collection(db, 'artifacts', appId, 'private_chats', chatID, 'messages'),
+                orderBy('createdAt', 'desc'),
+                limit(5)
+            );
+
+            const privateMsgsSnap = await getDocs(qPrivate);
+            if (privateMsgsSnap.empty) return;
+
+            const div = document.createElement('div');
+            div.className = "bg-purple-900/30 border border-purple-700 p-4 rounded-xl mb-6 shadow-lg";
+            div.innerHTML = '<h4 class="text-sm font-bold text-purple-400 mb-3"><i class="fas fa-lock mr-2"></i> Private Chat with Admin</h4>';
+            
+            const messagesDiv = document.createElement('div');
+            
+            // Display Messages
+            privateMsgsSnap.docs.reverse().forEach(doc => { 
+                const msg = doc.data();
+                const sender = msg.senderId === currentUser.uid ? 'You' : 'Admin';
+                const senderClass = msg.senderId === currentUser.uid ? 'text-teal-300' : 'text-purple-300';
+
+                messagesDiv.innerHTML += `
+                    <div class="text-xs text-slate-300 my-1">
+                        <span class="${senderClass} font-semibold">${sender}:</span> ${escapeHtml(msg.text)} 
+                        <span class="text-slate-500 ml-2">${timeAgo(msg.createdAt)}</span>
+                    </div>
+                `;
+            });
+
+            div.appendChild(messagesDiv);
+
+            // Add reply form for the user
+            div.innerHTML += `
+                <div class="mt-4 pt-3 border-t border-purple-800/50 flex gap-2">
+                    <textarea id="user-private-reply-input" rows="1" class="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-purple-500 resize-none scrollbar-hide text-white" placeholder="Reply to Admin privately..."></textarea>
+                    <button onclick="sendUserPrivateMessageToAdmin()" class="bg-purple-600 hover:bg-purple-500 text-white rounded-xl w-10 h-10 flex items-center justify-center transition shadow-lg shadow-purple-900/20" title="Send Reply">
+                        <i class="fas fa-reply"></i>
+                    </button>
+                </div>
+            `;
+            
+            container.appendChild(div);
+        }
+
+        // Function for User to reply to Admin (Dedicated to the banner)
+        window.sendUserPrivateMessageToAdmin = async () => {
+            if (!currentUser || !primaryAdminUID) return;
+            
+            const input = document.getElementById('user-private-reply-input');
+            const text = input.value.trim();
+            if (!text) return;
+
+            const userUID = currentUser.uid;
+            const adminUID = primaryAdminUID;
+            const chatID = getChatId(userUID, adminUID);
+            
+            input.value = ''; // Clear input
+
+            try {
+                // 1. Send Message
+                await addDoc(collection(db, 'artifacts', appId, 'private_chats', chatID, 'messages'), {
+                    text: text,
+                    senderId: userUID,
+                    receiverId: adminUID,
+                    senderNickname: userProfile.nickname,
+                    receiverNickname: 'Admin', 
+                    createdAt: serverTimestamp()
+                });
+                
+                // 2. Send Notification to Admin (using the new general type)
+                const adminProfileRef = doc(db, 'artifacts', appId, 'users', adminUID, 'profile', 'info');
+                const adminProfileSnap = await getDoc(adminProfileRef);
+                const adminNickname = adminProfileSnap.exists() ? adminProfileSnap.data().nickname : 'Admin';
+
+                await addDoc(collection(db, 'artifacts', appId, 'users', adminUID, 'notifications'), {
+                    type: 'private_chat', // Use general type
+                    senderNickname: userProfile.nickname,
+                    senderId: userUID, // Add senderId
+                    messageSnippet: text.substring(0, 50) + (text.length > 50 ? '...' : ''),
+                    isRead: false,
+                    createdAt: serverTimestamp()
+                });
+                
+                loadFeed(); // Reload feed to show the new message
+                
+            } catch (e) {
+                console.error("User private reply error:", e);
+                showToast("Failed to send private reply.", "error");
+            }
+        };
+
+
+        // دالة لإضافة زر الرد (Reply/Mention) وتخزين الـ UID
+        window.replyToMessage = (nickname, userId) => {
+            const input = document.getElementById('message-input');
+            const targetIdInput = document.getElementById('mention-target-uid');
+            
+            input.value = `@${nickname}: `;
+            targetIdInput.value = userId; // Store the target UID
+            
+            input.focus();
+            showToast(`Replying to ${nickname}. Send your message to notify them.`, 'info', 2000);
+        };
+
+
+        function createMessageCard(id, msg) {
+            const div = document.createElement('div');
+            // Check for mention
+            const isMention = msg.text.startsWith(`@${userProfile.nickname}:`);
+            
+            let cardClass = `bg-slate-800/50 backdrop-blur border border-slate-700 p-4 rounded-xl mb-4 animate-fade-in ${msg.isBot ? 'border-teal-500/30' : ''}`;
+            if (isMention) {
+                // استخدام "glowing-mention-card" لتطبيق التأثير اللوني المضيء
+                cardClass = `glowing-mention-card backdrop-blur p-4 rounded-xl mb-4 animate-fade-in`;
+            }
+
+            div.className = cardClass;
+            
+            const isMe = msg.userId === currentUser.uid;
+            const isAdmin = userProfile?.role === 'admin';
+            
+            // Highlight the mentioned name in the text
+            let highlightedText = escapeHtml(msg.text);
+            if (isMention) {
+                // تغليف اسم المستخدم المذكور باللون الأزرق المضيء
+                const mentionedPart = `@${userProfile.nickname}`;
+                const textWithoutMention = msg.text.substring(mentionedPart.length);
+                highlightedText = `<span class="glowing-mention-text">${mentionedPart}</span>: ${escapeHtml(textWithoutMention)}`;
+            }
+
+
+            div.innerHTML = `
+                <div class="flex justify-between items-start mb-2">
+                    <div class="flex items-center gap-2">
+                        <div class="w-8 h-8 rounded-full bg-gradient-to-br from-teal-500 to-purple-600 flex items-center justify-center text-xs font-bold text-white">
+                            ${msg.nickname.substring(0, 2).toUpperCase()}
+                        </div>
+                        <div>
+                            <span class="text-sm font-bold text-slate-200 ${msg.isBot ? 'text-teal-400' : ''}">
+                                ${msg.nickname} ${msg.isBot ? '<i class="fas fa-robot ml-1 text-xs"></i>' : ''}
+                            </span>
+                            <div class="text-xs text-slate-500">${msg.mood} • ${timeAgo(msg.createdAt)}</div>
+                        </div>
+                    </div>
+                    
+                    <div class="flex gap-2">
+                        ${!isMe && !msg.isBot ? `<button onclick="replyToMessage('${msg.nickname}', '${msg.userId}')" class="text-slate-400 hover:text-teal-400 transition" title="Reply/Mention"><i class="fas fa-reply"></i></button>` : ''}
+                        
+                        ${!isMe && !msg.isBot ? `<button onclick="openPrivateChat('${msg.userId}', '${msg.nickname}')" class="text-purple-400 hover:text-purple-300 transition" title="Private Chat"><i class="fas fa-envelope"></i></button>` : ''}
+
+                        ${!isMe && !msg.isBot ? `<button onclick="reportMessage('${id}')" class="text-slate-600 hover:text-red-400 transition" title="Report"><i class="fas fa-flag"></i></button>` : ''}
+                        
+                        ${(isAdmin || isMe) ? `<button onclick="deleteMessage('${id}')" class="text-red-500 hover:text-red-300 transition" title="Delete"><i class="fas fa-trash"></i></button>` : ''}
+                        
+                        ${isMe && !msg.isBot ? `<button onclick="editMessage('${id}', '${escapeHtml(msg.text)}')" class="text-teal-500 hover:text-teal-300 transition" title="Edit"><i class="fas fa-edit"></i></button>` : ''}
+                    </div>
+                </div>
+                <p class="text-slate-300 leading-relaxed text-sm whitespace-pre-wrap">${highlightedText}</p>
+                ${msg.isBot ? `<div class="mt-2 text-xs text-teal-500/60 italic">Automated Support • Not Medical Advice</div>` : ''}
+            `;
+            return div;
+        }
+
+        window.sendMessage = async () => {
+            if (!currentUser) return;
+            const input = document.getElementById('message-input');
+            const targetIdInput = document.getElementById('mention-target-uid');
+            
+            const text = input.value.trim();
+            if (!text) return;
+            
+            // Check for Mention
+            const isMention = text.startsWith('@');
+            let mentionedUserId = null;
+            let mentionedNickname = null;
+
+            if (isMention) {
+                // 1. Try to extract nickname from the start of the message
+                const match = text.match(/^@([^:\s]+):\s*.*$/);
+                if (match) {
+                    mentionedNickname = match[1];
+                    // 2. Use the stored UID if available (from replyToMessage)
+                    if (targetIdInput.value && (targetIdInput.value !== currentUser.uid)) {
+                        mentionedUserId = targetIdInput.value;
+                    } else {
+                        // If stored UID is missing or is the current user (error), try to fetch UID by nickname
+                        // NOTE: This can be unreliable if nicknames are not unique.
+                        const q = query(collection(db, 'artifacts', appId, 'users'), where('profile.info.nickname', '==', mentionedNickname));
+                        const snap = await getDocs(q);
+                        if (!snap.empty) {
+                            // Find the document that contains the matching nickname in its subcollection
+                             for (const userDoc of snap.docs) {
+                                const profileRef = doc(db, 'artifacts', appId, 'users', userDoc.id, 'profile', 'info');
+                                const profileSnap = await getDoc(profileRef);
+                                if (profileSnap.exists() && profileSnap.data().nickname === mentionedNickname) {
+                                     mentionedUserId = profileSnap.data().uid;
+                                     break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+
+            // Moderation check (Simple client-side for MVP)
+            const forbidden = ['kill', 'suicide', 'hurt myself', 'die'];
+            if (forbidden.some(word => text.toLowerCase().includes(word))) {
+                showToast("Help is available. Please call 988 or your local emergency number.", "warning", 5000);
+            }
+
+            input.value = '';
+            targetIdInput.value = ''; // Clear target UID after sending
+
+            try {
+                // 1. Send User Message
+                const messageRef = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'messages'), {
+                    text: text,
+                    userId: currentUser.uid,
+                    nickname: userProfile.nickname,
+                    mood: userProfile.mood,
+                    createdAt: serverTimestamp(),
+                    isReported: false,
+                    isBot: false
+                });
+
+                // 2. Send Notification if a valid user was mentioned 
+                if (mentionedUserId) {
+                    await addDoc(collection(db, 'artifacts', appId, 'users', mentionedUserId, 'notifications'), {
+                        type: 'mention',
+                        messageId: messageRef.id,
+                        senderNickname: userProfile.nickname,
+                        messageSnippet: text.substring(0, 50) + (text.length > 50 ? '...' : ''),
+                        isRead: false,
+                        createdAt: serverTimestamp()
+                    });
+                }
+
+
+                // 3. Simple Rule-Based AI Response (Client-side trigger)
+                checkForAIResponse(text);
+
+            } catch (e) {
+                console.error(e);
+                showToast("Failed to send.", "error");
+            }
+        };
+
+        function checkForAIResponse(userText) {
+            const lower = userText.toLowerCase();
+            let response = "";
+
+            if (lower.includes("sad") || lower.includes("crying")) {
+                response = "I'm sorry you're feeling this way. It's okay to let it out. We are here for you. 💙";
+            } else if (lower.includes("lonely") || lower.includes("alone")) {
+                response = "Loneliness is heavy, but you are not alone in this community. We see you. 👋";
+            } else if (lower.includes("anxious") || lower.includes("scared")) {
+                response = "Take a deep breath. In... and out. Focus on this moment. You are safe here. 🍃";
+            }
+
+            if (response) {
+                setTimeout(async () => {
+                    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'messages'), {
+                        text: response,
+                        userId: 'safezone-bot',
+                        nickname: 'SafeZone Bot',
+                        mood: 'Supportive',
+                        createdAt: serverTimestamp(),
+                        isReported: false,
+                        isBot: true
+                    });
+                }, 1500);
+            }
+        }
+
+        window.reportMessage = async (msgId) => {
+            if (!currentUser) return;
+            const reason = prompt("Why are you reporting this?");
+            if (!reason) return;
+            
+            try {
+                await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'reports'), {
+                    messageId: msgId,
+                    reportedBy: currentUser.uid,
+                    reason: reason,
+                    createdAt: serverTimestamp()
+                });
+                showToast("Report submitted. Thank you for keeping us safe.", "success");
+            } catch(e) { showToast("Error reporting.", "error"); }
+        };
+        
+        window.editMessage = async (msgId, currentText) => {
+            if (!currentUser) return;
+            const newText = prompt("Edit your message:", currentText);
+            if (!newText || newText.trim() === currentText.trim()) return;
+
+            try {
+                const msgRef = doc(db, 'artifacts', appId, 'public', 'data', 'messages', msgId);
+                await updateDoc(msgRef, {
+                    text: newText.trim(),
+                    editedAt: serverTimestamp()
+                });
+                showToast("Message updated.", "success");
+            } catch(e) { 
+                console.error(e);
+                showToast("Error updating message.", "error"); 
+            }
+        };
+        
+        // --- NOTES LOGIC (unchanged) ---
+        
+        function loadNotes() {
+            if (!currentUser) return;
+            if (unsubNotes) unsubNotes();
+            
+            const q = query(collection(db, 'artifacts', appId, 'public', 'data', 'notes'), orderBy('createdAt', 'desc'), limit(20));
+            
+            const container = document.getElementById('notes-grid');
+            
+            unsubNotes = onSnapshot(q, (snapshot) => {
+                container.innerHTML = '';
+                snapshot.forEach(doc => {
+                    const note = doc.data();
+                    const div = document.createElement('div');
+                    // Random pastel rotation
+                    const colors = ['bg-rose-900/40', 'bg-indigo-900/40', 'bg-teal-900/40', 'bg-amber-900/40'];
+                    const color = colors[Math.floor(Math.random() * colors.length)];
+                    
+                    const isMyNote = note.userId === currentUser.uid; 
+
+                    div.className = `${color} backdrop-blur p-4 rounded-lg border border-white/10 flex flex-col justify-between h-48 animate-scale-in`;
+                    div.innerHTML = `
+                        <div class="overflow-y-auto text-sm text-slate-200 font-handwriting italic leading-relaxed scrollbar-hide">"${escapeHtml(note.content)}"</div>
+                        <div class="mt-2 flex justify-between items-center text-xs text-slate-400 border-t border-white/10 pt-2">
+                            <span>Anonymous</span>
+                            ${isMyNote ? 
+                                `<button onclick="deleteNote('${doc.id}')" class="text-red-400 hover:text-red-300 transition"><i class="fas fa-trash-alt mr-1"></i> Delete</button>` 
+                                : 
+                                `<span>${timeAgo(note.createdAt)}</span>`
+                            }
+                        </div>
+                    `;
+                    container.appendChild(div);
+                });
+            }, (error) => console.error("Notes error:", error));
+        }
+
+        window.postNote = async () => {
+            if (!currentUser) return;
+            const input = document.getElementById('note-input');
+            const content = input.value.trim();
+            if(!content) return;
+            
+            input.value = '';
+            // Close modal/area
+            document.getElementById('note-writer').classList.add('hidden');
+
+            try {
+                await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'notes'), {
+                    content: content,
+                    userId: currentUser.uid,
+                    createdAt: serverTimestamp()
+                });
+                showToast("Note floated into the universe.", "success");
+            } catch(e) { showToast("Error posting note.", "error"); }
+        };
+        
+        window.deleteNote = async (id) => {
+            if(!confirm("Are you sure you want to delete this floating note?")) return;
+            try {
+                await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'notes', id));
+                showToast("Note deleted from the universe.", "success");
+            } catch(e) { showToast("Error deleting note.", "error"); }
+        };
+
+        // --- POLLS/QUIZ LOGIC (unchanged) ---
+
+        async function createPollCard(id, poll) {
+            const div = document.createElement('div');
+            div.className = `bg-indigo-900/40 border border-indigo-700 p-4 rounded-xl mb-4 animate-fade-in`;
+            
+            let optionsHtml = '';
+            const isAdmin = userProfile.role === 'admin';
+            // Check if user has already voted (basic client-side check)
+            const hasVoted = localStorage.getItem(`voted_poll_${id}_${currentUser.uid}`);
+            
+            // Fetch voters if admin OR if results are to be displayed
+            let allVoters = {};
+            if (isAdmin || hasVoted) {
+                 const votersCollectionRef = collection(db, 'artifacts', appId, 'public', 'data', 'polls', id, 'voters');
+                 const votersSnapshot = await getDocs(votersCollectionRef);
+                 votersSnapshot.forEach(voterDoc => {
+                    const voter = voterDoc.data();
+                    if (!allVoters[voter.optionKey]) {
+                        allVoters[voter.optionKey] = [];
+                    }
+                    allVoters[voter.optionKey].push(voter);
+                });
+            }
+
+
+            if (hasVoted || isAdmin) { // Show results if voted or if admin
+                // Display results (simplified for client-side)
+                const totalVotes = Object.values(poll.votes || {}).reduce((sum, count) => sum + count, 0);
+                optionsHtml = '<div class="mt-3 space-y-4">';
+                
+                Object.keys(poll.options).forEach((key, index) => {
+                    const count = poll.votes?.[key] || 0;
+                    const percentage = totalVotes > 0 ? ((count / totalVotes) * 100).toFixed(0) : 0;
+                    const isMyVote = localStorage.getItem(`voted_poll_${id}_${currentUser.uid}`) === key;
+                    const optionVoters = allVoters[key] || [];
+
+                    optionsHtml += `
+                        <div class="text-sm border-b border-slate-700/50 pb-2">
+                            <div class="flex justify-between items-center">
+                                <span class="text-md font-bold text-slate-200 ${isMyVote ? 'text-teal-300' : ''}">${index + 1}. ${poll.options[key]}</span>
+                                <span class="text-slate-400">${percentage}% (${count} votes)</span>
+                            </div>
+                            <div class="w-full bg-slate-700 rounded-full h-1.5 mt-1 mb-2">
+                                <div class="bg-indigo-400 h-1.5 rounded-full" style="width: ${percentage}%;"></div>
+                            </div>
+                    `;
+                    
+                    // Display Voters for this option (Admin only)
+                    if (isAdmin) {
+                         optionsHtml += `<div class="mt-2 pl-3 text-xs text-slate-500 border-l border-indigo-400/50">Voters:`;
+                        if (optionVoters.length === 0) {
+                            optionsHtml += ' <span>None.</span>';
+                        } else {
+                            optionVoters.forEach(voter => {
+                                // Add private chat button for each voter (Calling the generalized function)
+                                optionsHtml += `
+                                    <div class="flex justify-between items-center text-slate-300 mt-1">
+                                        <span class="text-white">${escapeHtml(voter.nickname)}</span>
+                                        <button onclick="openPrivateChat('${voter.userId}', '${escapeHtml(voter.nickname)}')" class="text-purple-400 hover:text-purple-300 transition ml-2" title="Private Chat with ${escapeHtml(voter.nickname)}">
+                                            <i class="fas fa-envelope text-xs"></i>
+                                        </button>
+                                    </div>
+                                `;
+                            });
+                        }
+                        optionsHtml += '</div>'; // Close Voters div
+                    }
+
+                    optionsHtml += '</div>'; // Close option block
+                });
+
+                optionsHtml += `</div><p class="text-xs text-slate-500 mt-2">Total votes: ${totalVotes}</p>`;
+
+            } else {
+                // Display options for voting (Non-admin, hasn't voted)
+                optionsHtml = '<div class="mt-3 space-y-2">';
+                Object.keys(poll.options).forEach((key, index) => {
+                    optionsHtml += `
+                        <button onclick="votePoll('${id}', '${key}', '${poll.options[key]}')" class="w-full text-left bg-slate-800 hover:bg-slate-700/80 transition p-2 rounded-lg text-sm text-slate-200">
+                            ${index + 1}. ${poll.options[key]}
+                        </button>
+                    `;
+                });
+                optionsHtml += '</div>';
+            }
+
+            div.innerHTML = `
+                <div class="flex justify-between items-start mb-2">
+                    <span class="text-md font-bold text-indigo-300">
+                        <i class="fas fa-poll mr-2"></i> Poll: ${poll.question}
+                    </span>
+                    <div class="text-xs text-slate-500">${timeAgo(poll.createdAt)}</div>
+                </div>
+                ${optionsHtml}
+            `;
+            return div;
+        }
+
+        async function displayPolls(container) {
+            const qPolls = query(collection(db, 'artifacts', appId, 'public', 'data', 'polls'), orderBy('createdAt', 'desc'), limit(5));
+            const pollsSnap = await getDocs(qPolls);
+            
+            // Loop through polls and append the card (must be awaited since createPollCard is now async)
+            for (const doc of pollsSnap.docs) {
+                const poll = doc.data();
+                const card = await createPollCard(doc.id, poll);
+                container.appendChild(card);
+            }
+        }
+        
+        // **FIX**: استخدام دالة increment لحل مشكلة التصويت وتخزين بيانات المصوت
+        window.votePoll = async (pollId, optionKey, optionValue) => {
+            if (localStorage.getItem(`voted_poll_${pollId}_${currentUser.uid}`)) {
+                return showToast("You have already voted on this poll.", "warning");
+            }
+            
+            try {
+                const pollRef = doc(db, 'artifacts', appId, 'public', 'data', 'polls', pollId);
+                
+                // 1. Atomically increment the vote count on the main poll document
+                await updateDoc(pollRef, {
+                    [`votes.${optionKey}`]: increment(1)
+                });
+                
+                // 2. Store the voter's data in the subcollection for admin viewing
+                const voterRef = doc(db, 'artifacts', appId, 'public', 'data', 'polls', pollId, 'voters', currentUser.uid);
+                await setDoc(voterRef, {
+                    nickname: userProfile.nickname,
+                    userId: currentUser.uid,
+                    optionKey: optionKey,
+                    optionValue: optionValue,
+                    createdAt: serverTimestamp()
+                });
+
+
+                localStorage.setItem(`voted_poll_${pollId}_${currentUser.uid}`, optionKey);
+                showToast(`Voted for: ${optionValue}`, "success");
+                loadFeed(); // Reload feed to show results
+            } catch (e) {
+                console.error("Voting error:", e);
+                showToast("Error recording vote. Try again.", "error");
+            }
+        };
+
+        window.publishPoll = async () => {
+            const question = document.getElementById('poll-question').value.trim();
+            const optionsText = document.getElementById('poll-options').value.trim();
+            
+            if (!question || !optionsText) return showToast("Question and options are required.", "error");
+            
+            const optionsArray = optionsText.split('\n').map(opt => opt.trim()).filter(opt => opt.length > 0);
+            if (optionsArray.length < 2) return showToast("Please provide at least two options.", "error");
+
+            const options = {};
+            optionsArray.forEach((opt, index) => {
+                options[`option${index}`] = opt;
+            });
+
+            try {
+                await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'polls'), {
+                    question: question,
+                    options: options,
+                    votes: {}, // Initial count is empty
+                    creatorId: currentUser.uid,
+                    createdAt: serverTimestamp()
+                });
+                showToast("Poll published successfully!", "success");
+                document.getElementById('poll-creator-area').classList.add('hidden');
+                document.getElementById('poll-question').value = '';
+                document.getElementById('poll-options').value = '';
+                loadAdmin();
+            } catch(e) {
+                console.error(e);
+                showToast("Error publishing poll.", "error");
+            }
+        };
+
+
+        // --- GENERALIZED PRIVATE CHAT LOGIC ---
+
+        // Helper to create a consistent chat ID
+        function getChatId(uid1, uid2) {
+            return uid1 < uid2 ? `${uid1}_${uid2}` : `${uid2}_${uid1}`;
+        }
+        
+        // **GENERALIZED** Function to open any private chat
+        window.openPrivateChat = (targetUserId, targetNickname) => {
+            // Guard against chatting with self
+            if (!currentUser || targetUserId === currentUser.uid) {
+                return showToast("Cannot start a private chat with yourself.", "warning");
+            }
+            
+            document.getElementById('private-chat-overlay').classList.remove('hidden');
+            document.getElementById('chat-header').textContent = `Chat with ${targetNickname}`;
+            
+            // Set the send button to call the general send function
+            document.getElementById('private-chat-send-btn').onclick = () => sendPrivateMessage(targetUserId, targetNickname);
+
+            // Store current target
+            document.getElementById('private-chat-overlay').dataset.targetId = targetUserId;
+
+            loadPrivateChat(targetUserId);
+        };
+
+        // **GENERALIZED** Function to load chat messages
+        function loadPrivateChat(targetUserId) {
+            const currentUID = currentUser.uid;
+            const chatID = getChatId(targetUserId, currentUID);
+            const chatContainer = document.getElementById('private-chat-container');
+            
+            const qChat = query(
+                collection(db, 'artifacts', appId, 'private_chats', chatID, 'messages'),
+                orderBy('createdAt', 'asc')
+            );
+
+            // Cleanup previous listener if any
+            if (window.unsubPrivateChat) window.unsubPrivateChat();
+
+            window.unsubPrivateChat = onSnapshot(qChat, (snapshot) => {
+                chatContainer.innerHTML = '';
+                snapshot.forEach(doc => {
+                    const msg = doc.data();
+                    const isMe = msg.senderId === currentUID;
+                    const msgClass = isMe ? 'bg-purple-700 ml-auto' : 'bg-slate-700 mr-auto';
+                    const senderName = isMe ? `${userProfile.nickname} (You)` : msg.senderNickname;
+
+                    chatContainer.innerHTML += `
+                        <div class="max-w-[80%] my-2 p-3 rounded-xl ${msgClass}">
+                            <div class="text-xs font-bold ${isMe ? 'text-white' : 'text-purple-300'} mb-1">${senderName}</div>
+                            <p class="text-sm">${escapeHtml(msg.text)}</p>
+                            <div class="text-[10px] text-right mt-1 text-slate-300/50">${timeAgo(msg.createdAt)}</div>
+                        </div>
+                    `;
+                });
+                // Scroll to bottom
+                chatContainer.scrollTop = chatContainer.scrollHeight;
+            });
+        }
+        
+        // **GENERALIZED** Function to send private message
+        window.sendPrivateMessage = async (targetUserId, targetNickname) => {
+            const input = document.getElementById('private-chat-input');
+            const text = input.value.trim();
+            if (!text) return;
+            
+            const senderUID = currentUser.uid;
+            const senderNickname = userProfile.nickname;
+            const chatID = getChatId(targetUserId, senderUID);
+            
+            input.value = '';
+
+            try {
+                // 1. Send Message
+                await addDoc(collection(db, 'artifacts', appId, 'private_chats', chatID, 'messages'), {
+                    text: text,
+                    senderId: senderUID,
+                    receiverId: targetUserId,
+                    senderNickname: senderNickname,
+                    receiverNickname: targetNickname,
+                    createdAt: serverTimestamp()
+                });
+                
+                // 2. Send Notification to the target user (using the new senderId)
+                await addDoc(collection(db, 'artifacts', appId, 'users', targetUserId, 'notifications'), {
+                    type: 'private_chat', 
+                    senderNickname: senderNickname,
+                    senderId: senderUID, // Added senderId for reliable notification handling
+                    messageSnippet: text.substring(0, 50) + (text.length > 50 ? '...' : ''),
+                    isRead: false,
+                    createdAt: serverTimestamp()
+                });
+                
+            } catch (e) {
+                console.error("Private chat error:", e);
+                showToast("Failed to send private message.", "error");
+            }
+        };
+
+        window.closePrivateChat = () => {
+            document.getElementById('private-chat-overlay').classList.add('hidden');
+            if (window.unsubPrivateChat) {
+                window.unsubPrivateChat();
+                window.unsubPrivateChat = null;
+            }
+        };
+        
+        // **NEW**: دالة تحميل وعرض الأعضاء
+        async function loadAdminMembers() {
+            const membersContainer = document.getElementById('admin-members');
+            membersContainer.innerHTML = '<h3 class="text-lg font-bold mb-4 text-teal-400">Community Members</h3><p class="text-slate-500"><i class="fas fa-spinner fa-spin mr-2"></i> Loading members...</p>';
+
+            try {
+                // Get all top-level user documents
+                const usersCollectionRef = collection(db, 'artifacts', appId, 'users');
+                const usersSnapshot = await getDocs(usersCollectionRef);
+
+                let membersHtml = '';
+                let memberCount = 0;
+
+                for (const userDoc of usersSnapshot.docs) {
+                    const uid = userDoc.id;
+                    // Fetch the actual profile data from the subcollection
+                    const profileRef = doc(db, 'artifacts', appId, 'users', uid, 'profile', 'info');
+                    const profileSnap = await getDoc(profileRef);
+
+                    if (profileSnap.exists()) {
+                        const profile = profileSnap.data();
+                        
+                        if (profile.role === 'admin') continue; // Skip other admins
+                        memberCount++;
+
+                        membersHtml += `
+                            <div class="bg-black/40 p-3 rounded mb-2 border border-slate-700 flex justify-between items-center transition hover:bg-black/50">
+                                <div class="truncate mr-2">
+                                    <div class="text-slate-200 text-sm font-bold truncate">${escapeHtml(profile.nickname)}</div>
+                                    <div class="text-xs text-slate-500 italic truncate">${escapeHtml(profile.bio)}</div>
+                                    <div class="text-[10px] text-slate-600">Mood: ${profile.mood} | Joined: ${timeAgo(profile.createdAt)}</div>
+                                </div>
+                                <button onclick="openPrivateChat('${uid}', '${escapeHtml(profile.nickname)}')" class="text-purple-400 hover:text-purple-300 transition shrink-0" title="Private Chat">
+                                    <i class="fas fa-envelope text-lg"></i>
+                                </button>
+                            </div>
+                        `;
+                    }
+                }
+
+                membersContainer.innerHTML = `
+                    <h3 class="text-lg font-bold mb-4 text-teal-400">Community Members (${memberCount} total)</h3>
+                    <div class="max-h-96 overflow-y-auto pr-2 custom-scrollbar">${membersHtml || '<p class="text-slate-500">No members found besides admin.</p>'}</div>
+                `;
+
+            } catch (e) {
+                console.error("Error loading admin members:", e);
+                membersContainer.innerHTML = `<h3 class="text-lg font-bold mb-4 text-teal-400">Community Members</h3><p class="text-red-500">Error loading members: ${e.message}</p>`;
+            }
+        }
+
+
+        function loadAdmin() {
+            if (!currentUser || userProfile.role !== 'admin') return;
+            
+            // Load Members
+            loadAdminMembers();
+
+            // Load Reports (Unchanged)
+            const reportsContainer = document.getElementById('admin-reports');
+            const qReports = query(collection(db, 'artifacts', appId, 'public', 'data', 'reports'), orderBy('createdAt', 'desc'), limit(10));
+            
+            onSnapshot(qReports, (snapshot) => {
+                let html = '<h3 class="text-lg font-bold mb-4 text-red-400">Recent Reports</h3>';
+                if(snapshot.empty) html += '<p class="text-slate-500">No reports.</p>';
+                
+                snapshot.forEach(doc => {
+                    const r = doc.data();
+                    // Simplified: Message content must be fetched separately for better admin view
+                    html += `
+                        <div class="bg-black/40 p-3 rounded mb-2 border border-red-900/50 flex justify-between items-center">
+                            <div>
+                                <div class="text-red-400 text-sm font-bold">Reason: ${r.reason}</div>
+                                <div class="text-xs text-slate-500">Msg ID: ${r.messageId}</div>
+                            </div>
+                            <button onclick="deleteMessage('${r.messageId}')" class="bg-red-600 hover:bg-red-700 text-white px-3 py-1 rounded text-xs">Delete Content</button>
+                        </div>
+                    `;
+                });
+                reportsContainer.innerHTML = html;
+            }, (error) => console.error("Admin error:", error));
+
+
+            // Load Polls Management (Simple list)
+            const pollsContainer = document.getElementById('admin-polls-list');
+            const qPolls = query(collection(db, 'artifacts', appId, 'public', 'data', 'polls'), orderBy('createdAt', 'desc'), limit(5));
+            
+            onSnapshot(qPolls, (snapshot) => {
+                let html = '<h3 class="text-lg font-bold mb-4 text-indigo-400">Manage Polls</h3>';
+                if(snapshot.empty) html += '<p class="text-slate-500">No active polls.</p>';
+                
+                snapshot.forEach(doc => {
+                    const p = doc.data();
+                    const totalVotes = Object.values(p.votes || {}).reduce((sum, count) => sum + count, 0);
+                    html += `
+                        <div class="bg-black/40 p-3 rounded mb-2 border border-indigo-900/50 flex justify-between items-center">
+                            <div>
+                                <div class="text-indigo-300 text-sm font-bold">${p.question}</div>
+                                <div class="text-xs text-slate-500">${totalVotes} votes</div>
+                            </div>
+                            <button onclick="deletePoll('${doc.id}')" class="bg-red-600 hover:bg-red-700 text-white px-3 py-1 rounded text-xs">Delete Poll</button>
+                        </div>
+                    `;
+                });
+                pollsContainer.innerHTML = html;
+            });
+        }
+
+        window.deleteMessage = async (id) => {
+            if(!confirm("Delete this message permanently?")) return;
+            try {
+                await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'messages', id));
+                showToast("Message deleted.", "success");
+            } catch(e) { showToast("Error deleting.", "error"); }
+        };
+
+        window.deletePoll = async (id) => {
+            if(!confirm("Delete this poll permanently?")) return;
+            try {
+                await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'polls', id));
+                showToast("Poll deleted.", "success");
+            } catch(e) { showToast("Error deleting poll.", "error"); }
+        };
+
+        // --- NOTIFICATION LOGIC ---
+
+        function loadNotifications() {
+            if (!currentUser) return;
+            if (unsubNotifications) unsubNotifications(); 
+            
+            // Query: Get last 20 notifications for the current user, ordered by creation time (newest first)
+            const qNotifications = query(
+                collection(db, 'artifacts', appId, 'users', currentUser.uid, 'notifications'), 
+                orderBy('createdAt', 'desc'), 
+                limit(20)
+            );
+            
+            const listContainer = document.getElementById('notifications-list');
+            
+            unsubNotifications = onSnapshot(qNotifications, (snapshot) => {
+                listContainer.innerHTML = '';
+                let unreadCount = 0;
+
+                snapshot.forEach(doc => {
+                    const notif = doc.data();
+                    const notifId = doc.id;
+
+                    if (!notif.isRead) {
+                        unreadCount++;
+                    }
+
+                    const cardClass = notif.isRead ? 'bg-slate-800/50' : 'bg-teal-900/50 border border-teal-700 shadow-lg';
+                    let icon = 'fa-info-circle';
+                    let title = 'New Activity';
+                    let actionText = '';
+                    let action = '';
+
+                    if (notif.type === 'mention') {
+                        icon = 'fa-at';
+                        title = `You were mentioned by ${escapeHtml(notif.senderNickname)}`;
+                        actionText = `View message: "${escapeHtml(notif.messageSnippet)}"`;
+                        action = `Maps('feed')`; // Simple action: go to feed
+                    } else if (notif.type === 'private_chat') { // Handle all private chats here
+                        const isFromAdmin = notif.senderId === primaryAdminUID; // Use stored Admin UID
+
+                        icon = isFromAdmin ? 'fa-user-shield' : 'fa-envelope-open-text';
+                        title = isFromAdmin ? `Private Message from Admin` : `New Private Message from ${escapeHtml(notif.senderNickname)}`;
+                        actionText = `Message: "${escapeHtml(notif.messageSnippet)}"`;
+                        // Action: Open the private chat window directly
+                        action = `openPrivateChat('${notif.senderId}', '${escapeHtml(notif.senderNickname)}'); closePrivateChat();`; 
+                    }
+                    
+                    // The notification card creation
+                    listContainer.innerHTML += `
+                        <div id="notif-${notifId}" class="${cardClass} p-4 rounded-xl mb-3 flex items-center gap-4 transition duration-300">
+                            <i class="fas ${icon} text-xl ${notif.isRead ? 'text-slate-500' : 'text-teal-400'}"></i>
+                            <div class="flex-1">
+                                <div class="font-bold text-slate-200">${title}</div>
+                                <div class="text-sm text-slate-400">${actionText}</div>
+                                <div class="text-xs text-slate-500 mt-1">${timeAgo(notif.createdAt)}</div>
+                            </div>
+                            <button onclick="${action}" class="text-teal-400 hover:text-teal-300 transition text-sm flex items-center">
+                                <i class="fas fa-arrow-right"></i>
+                            </button>
+                        </div>
+                    `;
+                });
+                
+                // Update badge count
+                updateNotificationBadge(unreadCount);
+
+                if (snapshot.empty) {
+                    listContainer.innerHTML = '<p class="text-center text-slate-500 mt-10">You have no notifications yet.</p>';
+                }
+
+            }, (error) => console.error("Notifications error:", error));
+        }
+
+        function updateNotificationBadge(count) {
+            if (count > 0) {
+                notificationCountBadge.classList.remove('hidden');
+                notificationCountBadge.textContent = count > 9 ? '9+' : count;
+            } else {
+                notificationCountBadge.classList.add('hidden');
+            }
+        }
+        
+        // Mark all unread notifications as read when the user views the notifications tab
+        async function markNotificationsAsRead() {
+            if (!currentUser) return;
+            
+            try {
+                const qUnread = query(
+                    collection(db, 'artifacts', appId, 'users', currentUser.uid, 'notifications'), 
+                    where('isRead', '==', false)
+                );
+                
+                const snapshot = await getDocs(qUnread);
+                const batch = db.batch();
+
+                snapshot.docs.forEach(doc => {
+                    const docRef = doc.ref;
+                    batch.update(docRef, { isRead: true });
+                });
+
+                if (snapshot.size > 0) {
+                    await batch.commit();
+                    // Listener will automatically update the UI and badge
+                }
+            } catch (e) {
+                console.error("Error marking notifications as read:", e);
+            }
+        }
+
+
+        // --- UTILS (unchanged) ---
+
+        function showToast(msg, type = 'info', duration=3000) {
+            const toast = document.createElement('div');
+            const colors = { success: 'bg-teal-600', error: 'bg-red-600', warning: 'bg-amber-600', info: 'bg-slate-600' };
+            toast.className = `fixed top-4 left-1/2 -translate-x-1/2 ${colors[type]} text-white px-6 py-3 rounded-full shadow-xl z-50 text-sm font-bold transition-all transform translate-y-0 opacity-100 flex items-center gap-2`;
+            toast.innerHTML = `<i class="fas ${type === 'success' ? 'fa-check' : 'fa-info-circle'}"></i> ${msg}`;
+            document.body.appendChild(toast);
+            setTimeout(() => {
+                toast.classList.add('-translate-y-10', 'opacity-0');
+                setTimeout(() => toast.remove(), 500);
+            }, duration);
+        }
+
+        function escapeHtml(text) {
+            if (!text) return "";
+            return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+        }
+
+        function timeAgo(timestamp) {
+            if (!timestamp) return 'Just now';
+            const date = timestamp.toDate();
+            const seconds = Math.floor((new Date() - date) / 1000);
+            let interval = seconds / 31536000;
+            if (interval > 1) return Math.floor(interval) + "y";
+            interval = seconds / 2592000;
+            if (interval > 1) return Math.floor(interval) + "mo";
+            interval = seconds / 86400;
+            if (interval > 1) return Math.floor(interval) + "d";
+            interval = seconds / 3600;
+            if (interval > 1) return Math.floor(interval) + "h";
+            interval = seconds / 60;
+            if (interval > 1) return Math.floor(interval) + "m";
+            return "Just now";
+        }
+
+        // Initialize
+        initAuth();
+
+    </script>
+
+    <style>
+        /* Custom aesthetics for calming effect */
+        body { font-family: 'Nunito', sans-serif; background-color: #0f172a; }
+        .glass { background: rgba(30, 41, 59, 0.7); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border: 1px solid rgba(255, 255, 255, 0.05); }
+        .scrollbar-hide::-webkit-scrollbar { display: none; }
+        .font-handwriting { font-family: cursive; /* Simple fallback */ }
+        
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        .animate-fade-in { animation: fadeIn 0.4s ease-out forwards; }
+        @keyframes scaleIn { from { opacity: 0; transform: scale(0.95); } to { opacity: 1; transform: scale(1); } }
+        .animate-scale-in { animation: scaleIn 0.3s ease-out forwards; }
+
+        /* تنسيقات المنشن الجديدة */
+        .glowing-mention-card {
+            background: rgba(8, 47, 73, 0.7); /* أزرق داكن شفاف */
+            border: 1px solid rgba(13, 148, 235, 0.5); /* إطار أزرق فاتح */
+            box-shadow: 0 0 10px rgba(13, 148, 235, 0.3); /* توهج خفيف */
+        }
+        .glowing-mention-text {
+            color: #38bdf8; /* أزرق سماوي فاقع */
+            font-weight: bold;
+            text-shadow: 0 0 5px rgba(56, 189, 248, 0.7); /* تأثير التوهج */
+        }
+        
+        /* Custom Scrollbar for max-h-96 lists */
+        .custom-scrollbar::-webkit-scrollbar { width: 6px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: #1e293b; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #475569; border-radius: 3px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #64748b; }
+    </style>
+</head>
+<body class="bg-slate-950 text-slate-100 h-screen w-screen overflow-hidden flex flex-col">
+
+    <div id="view-entry" class="fixed inset-0 z-50 bg-slate-950 overflow-y-auto">
+        <div class="min-h-full w-full flex flex-col items-center justify-center p-4 py-10">
+            <div class="glass w-full max-w-md p-8 rounded-2xl shadow-2xl border-t border-teal-500/20">
+                <div class="text-center mb-8">
+                    <div class="w-16 h-16 bg-gradient-to-tr from-teal-400 to-purple-500 rounded-full mx-auto mb-4 flex items-center justify-center shadow-[0_0_20px_rgba(45,212,191,0.3)]">
+                        <i class="fas fa-shield-heart text-2xl text-white"></i>
+                    </div>
+                    <h1 class="text-3xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-teal-300 to-purple-300">SafeZone</h1>
+                    <p class="text-slate-400 text-sm mt-2">Anonymous Peer Support</p>
+                </div>
+
+                <div class="space-y-4">
+                    <div>
+                        <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Nickname</label>
+                        <input type="text" id="input-nick" placeholder="e.g. LostStar99" class="w-full bg-slate-900/50 border border-slate-700 rounded-xl px-4 py-3 focus:outline-none focus:border-teal-500 transition text-slate-200">
+                    </div>
+
+                    <div>
+                        <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">How are you feeling?</label>
+                        <select id="input-mood" class="w-full bg-slate-900/50 border border-slate-700 rounded-xl px-4 py-3 focus:outline-none focus:border-teal-500 transition text-slate-200">
+                            <option value="Okay">Okay</option>
+                            <option value="Anxious">Anxious</option>
+                            <option value="Sad">Sad</option>
+                            <option value="Lonely">Lonely</option>
+                            <option value="Hopeful">Hopeful</option>
+                            <option value="Tired">Tired</option>
+                        </select>
+                    </div>
+
+                    <div>
+                        <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Short Bio</label>
+                        <input type="text" id="input-bio" placeholder="e.g. Just looking for friends" class="w-full bg-slate-900/50 border border-slate-700 rounded-xl px-4 py-3 focus:outline-none focus:border-teal-500 transition text-slate-200">
+                    </div>
+
+                    <div class="pt-2">
+                        <label class="flex items-start gap-3 cursor-pointer group">
+                            <input type="checkbox" id="check-terms" class="mt-1 w-4 h-4 rounded bg-slate-800 border-slate-600 text-teal-500 focus:ring-offset-slate-900">
+                            <span class="text-xs text-slate-400 group-hover:text-slate-300 transition">
+                                I agree to be kind and respectful. I understand this is <strong>not</strong> a replacement for professional medical help.
+                            </span>
+                        </label>
+                    </div>
+                    
+                    <div class="pt-4">
+                        <label class="text-xs font-bold text-slate-700 uppercase tracking-wider ml-1">Admin Code (Optional)</label>
+                        <input type="password" id="input-admin-code" placeholder="Leave empty if user" class="w-full bg-transparent border border-slate-800 rounded px-2 py-1 text-xs text-slate-500 focus:border-slate-600 outline-none">
+                    </div>
+
+                    <button onclick="handleEntry()" class="w-full bg-gradient-to-r from-teal-600 to-teal-500 hover:from-teal-500 hover:to-teal-400 text-white font-bold py-3.5 rounded-xl shadow-lg shadow-teal-900/20 transition transform hover:scale-[1.02] active:scale-95">
+                        Enter SafeZone
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <nav id="main-nav" class="hidden glass fixed bottom-0 md:top-0 md:bottom-auto w-full z-40 px-6 py-3 flex justify-between items-center md:h-16">
+        
+        <div class="flex items-center gap-2">
+             <i class="fas fa-shield-heart text-teal-400 text-xl"></i>
+             <span class="font-bold text-lg hidden md:block tracking-tight text-slate-200">SafeZone</span>
+        </div>
+        
+        <div class="flex gap-2 bg-slate-900/50 p-1 rounded-full">
+            <button id="nav-feed" onclick="navigate('feed')" class="nav-btn px-6 py-2 rounded-full text-sm font-medium transition text-teal-400 bg-slate-800">Community</button>
+            <button id="nav-notes" onclick="navigate('notes')" class="nav-btn px-6 py-2 rounded-full text-sm font-medium transition text-slate-400 hover:text-slate-200">Peer Notes</button>
+            
+            <button id="nav-notifications" onclick="navigate('notifications')" class="nav-btn relative px-6 py-2 rounded-full text-sm font-medium transition text-slate-400 hover:text-slate-200">
+                <i class="fas fa-bell"></i>
+                <span id="notification-count-badge" class="hidden absolute top-0 right-0 inline-flex items-center justify-center px-2 py-1 text-xs font-bold leading-none text-red-100 transform translate-x-1/2 -translate-y-1/2 bg-red-600 rounded-full">0</span>
+            </button>
+            
+            <button id="nav-admin" onclick="navigate('admin')" class="nav-btn hidden px-6 py-2 rounded-full text-sm font-medium transition text-red-400 hover:text-red-300"><i class="fas fa-lock"></i></button>
+        </div>
+        
+        <div>
+            <button onclick="logoutUser()" class="nav-btn text-slate-400 hover:text-red-400 transition ml-4 md:ml-0">
+                <i class="fas fa-sign-out-alt text-lg"></i>
+                <span class="hidden md:inline text-sm font-medium ml-2">Logout</span>
+            </button>
+        </div>
+    </nav>
+
+    <main class="flex-1 relative mt-0 md:mt-16 pb-20 md:pb-0 overflow-hidden">
+        
+        <div id="view-feed" class="h-full flex flex-col max-w-2xl mx-auto hidden">
+            <div class="px-4 py-2 bg-slate-900/80 text-center border-b border-white/5">
+                <p class="text-[10px] text-slate-500 uppercase tracking-widest font-bold">Emergency? Call 911 or 988 (US)</p>
+            </div>
+
+            <div id="feed-container" class="flex-1 overflow-y-auto p-4 scrollbar-hide flex flex-col"> 
+                <div class="flex items-center justify-center h-full text-slate-600">
+                    <i class="fas fa-circle-notch fa-spin mr-2"></i> Connecting to safe space...
+                </div>
+            </div>
+
+            <div class="p-4 bg-slate-900 border-t border-slate-800">
+                <div class="flex gap-2">
+                    <textarea id="message-input" rows="1" class="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-teal-500 resize-none scrollbar-hide text-white" placeholder="Share your thoughts anonymously..."></textarea>
+                    <input type="hidden" id="mention-target-uid" value=""> <button onclick="sendMessage()" class="bg-teal-600 hover:bg-teal-500 text-white rounded-xl w-12 flex items-center justify-center transition shadow-lg shadow-teal-900/20">
+                        <i class="fas fa-paper-plane"></i>
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <div id="view-notifications" class="h-full overflow-y-auto p-6 hidden">
+            <div class="max-w-xl mx-auto">
+                <h2 class="text-2xl font-bold text-teal-300 mb-6">Your Notifications</h2>
+                
+                <div id="notifications-list">
+                    <p class="text-center text-slate-500 mt-10"><i class="fas fa-spinner fa-spin mr-2"></i> Loading notifications...</p>
+                </div>
+            </div>
+        </div>
+
+        <div id="view-notes" class="h-full overflow-y-auto p-6 hidden">
+            <div class="max-w-4xl mx-auto">
+                <div class="flex justify-between items-center mb-6">
+                    <div>
+                        <h2 class="text-2xl font-bold text-slate-200">Floating Notes</h2>
+                        <p class="text-slate-500 text-sm">Read thoughts from the universe. Post your own.</p>
+                    </div>
+                    <button onclick="document.getElementById('note-writer').classList.remove('hidden')" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-teal-400 px-4 py-2 rounded-lg text-sm font-bold transition">
+                        <i class="fas fa-pen mr-2"></i> Write Note
+                    </button>
+                </div>
+
+                <div id="notes-grid" class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+                    </div>
+            </div>
+
+            <div id="note-writer" class="absolute inset-0 z-50 bg-slate-950/90 backdrop-blur flex items-center justify-center p-6 hidden">
+                <div class="glass w-full max-w-lg p-6 rounded-2xl border border-slate-700">
+                    <h3 class="text-lg font-bold mb-4">Write a Note</h3>
+                    <textarea id="note-input" class="w-full h-40 bg-slate-900/50 border border-slate-700 rounded-xl p-4 text-slate-200 focus:outline-none focus:border-teal-500 mb-4" placeholder="Dear Diary..."></textarea>
+                    <div class="flex justify-end gap-3">
+                        <button onclick="document.getElementById('note-writer').classList.add('hidden')" class="text-slate-400 hover:text-white px-4 py-2 text-sm">Cancel</button>
+                        <button onclick="postNote()" class="bg-teal-600 hover:bg-teal-500 text-white px-6 py-2 rounded-lg text-sm font-bold shadow-lg">Post to Universe</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div id="view-admin" class="h-full overflow-y-auto p-6 hidden">
+            <div class="max-w-4xl mx-auto">
+                <h1 class="text-2xl font-bold text-red-400 mb-6 flex items-center gap-2">
+                    <i class="fas fa-user-shield"></i> Moderation Panel
+                </h1>
+                
+                <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
+                    
+                    <div class="glass p-6 rounded-xl border border-indigo-900/30">
+                        <div class="flex justify-between items-center mb-4">
+                            <h3 class="text-lg font-bold text-indigo-400">Quiz/Poll Creator</h3>
+                            <button onclick="document.getElementById('poll-creator-area').classList.toggle('hidden')" class="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1 rounded text-sm"><i class="fas fa-plus mr-1"></i> New Poll</button>
+                        </div>
+                        
+                        <div id="poll-creator-area" class="hidden space-y-3 bg-black/30 p-4 rounded-lg mb-4">
+                            <input type="text" id="poll-question" placeholder="Quiz Question?" class="w-full bg-slate-900/50 border border-slate-700 rounded-lg px-3 py-2 text-sm focus:outline-none text-white">
+                            <textarea id="poll-options" rows="4" placeholder="Enter options, each on a new line" class="w-full bg-slate-900/50 border border-slate-700 rounded-lg px-3 py-2 text-sm focus:outline-none text-white"></textarea>
+                            <button onclick="publishPoll()" class="w-full bg-teal-600 hover:bg-teal-700 text-white font-bold py-2 rounded-lg text-sm">Publish Poll</button>
+                        </div>
+
+                        <div id="admin-polls-list">
+                            <p class="text-slate-500">Loading poll list...</p>
+                        </div>
+                    </div>
+                    
+                    <div id="admin-members" class="glass p-6 rounded-xl border border-teal-900/30">
+                        <p class="text-slate-500">Loading members...</p>
+                    </div>
+
+
+                    <div id="admin-reports" class="glass p-6 rounded-xl border border-red-900/30 min-h-[200px]">
+                        <p>Loading reports...</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+        
+        <div id="private-chat-overlay" class="fixed inset-0 z-50 bg-slate-950/95 backdrop-blur hidden flex items-center justify-center p-4">
+            <div class="glass w-full max-w-xl h-full md:h-5/6 flex flex-col rounded-xl border border-purple-700/50 shadow-2xl">
+                
+                <div class="p-4 border-b border-slate-700 flex justify-between items-center">
+                    <h3 id="chat-header" class="text-xl font-bold text-purple-400">Private Chat</h3>
+                    <button onclick="closePrivateChat()" class="text-slate-400 hover:text-white"><i class="fas fa-times"></i></button>
+                </div>
+
+                <div id="private-chat-container" class="flex-1 overflow-y-auto p-4 flex flex-col space-y-2">
+                    <div class="text-center text-slate-500 my-auto">Start of chat.</div>
+                </div>
+
+                <div class="p-4 border-t border-slate-700">
+                    <div class="flex gap-2">
+                        <textarea id="private-chat-input" rows="1" class="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-purple-500 resize-none scrollbar-hide text-white" placeholder="Reply privately..."></textarea>
+                        <button id="private-chat-send-btn" class="bg-purple-600 hover:bg-purple-500 text-white rounded-xl w-12 flex items-center justify-center transition shadow-lg shadow-purple-900/20">
+                            <i class="fas fa-paper-plane"></i>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+    </main>
+
+</body>
+</html>
